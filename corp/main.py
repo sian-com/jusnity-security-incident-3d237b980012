@@ -1,30 +1,51 @@
-"""コーポレートサイト（お知らせと画像アップロード）の教材用最小実装（脆弱な main 版）。"""
+"""コーポレートサイト（お知らせと画像アップロード）の教材用最小実装（多層修正済みの solution 版）。"""
+import hmac
 import html
+import json
 import os
+import re
 from pathlib import Path
+from typing import Optional
 
-import psycopg
-from fastapi import FastAPI, HTTPException, Request
+from fastapi import FastAPI, Header, HTTPException, Request
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse
 
-DATABASE_URL = os.environ["DATABASE_URL"]
-MEDIA_DIR = Path(os.environ.get("MEDIA_DIR", "/srv/www/corp/media"))
-MEDIA_DIR.mkdir(parents=True, exist_ok=True)
+MEDIA_DIR = Path(os.environ.get("MEDIA_DIR", "/srv/corp_media")).resolve()
+ADMIN_TOKEN = os.environ.get("CORP_ADMIN_TOKEN", "")
+NEWS = json.loads((Path(__file__).parent / "news.json").read_text(encoding="utf-8"))
+
+# 層1：受け付けるのは画像・PDF の単純なファイル名だけ（ディレクトリ区切り・「..」・先頭のドットは不可）
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(png|jpg|jpeg|gif|pdf)$")
+MEDIA_TYPES = {"png": "image/png", "jpg": "image/jpeg", "jpeg": "image/jpeg", "gif": "image/gif", "pdf": "application/pdf"}
+MAX_BYTES = 1024 * 1024
 
 app = FastAPI(title="Demo Corporate Site", docs_url=None, redoc_url=None, openapi_url=None)
 
 
+def require_admin(token: Optional[str]) -> None:
+    """層1：管理者トークンを定数時間比較で確かめる。"""
+    if not ADMIN_TOKEN or not token or not hmac.compare_digest(token.encode(), ADMIN_TOKEN.encode()):
+        raise HTTPException(status_code=401, detail="admin_auth_required")
+
+
+def safe_media_path(name: str) -> Path:
+    """層1：ファイル名を許可リストで確かめ、解決後のパスがメディア領域の中にあることを確かめる。"""
+    if not NAME_RE.fullmatch(name or ""):
+        raise HTTPException(status_code=400, detail="invalid_filename")
+    path = (MEDIA_DIR / name).resolve()
+    if path.parent != MEDIA_DIR:
+        raise HTTPException(status_code=400, detail="invalid_filename")
+    return path
+
+
 @app.get("/corp/ready")
 def ready():
-    return {"status": "ok", "service": "jusnity-lab-d178-corp", "variant": "vulnerable-main"}
+    return {"status": "ok", "service": "jusnity-lab-d178-corp", "variant": "hardened-solution"}
 
 
 @app.get("/corp/", response_class=HTMLResponse)
 def index():
-    with psycopg.connect(DATABASE_URL) as conn, conn.cursor() as cur:
-        cur.execute("SELECT published, title FROM lab_news ORDER BY published DESC")
-        rows = cur.fetchall()
-    items = "".join(f"<li>{html.escape(str(d))} {html.escape(t)}</li>" for d, t in rows)
+    items = "".join(f"<li>{html.escape(n['published'])} {html.escape(n['title'])}</li>" for n in NEWS)
     return (
         "<!doctype html><html lang='ja'><head><meta charset='utf-8'><title>会社案内（デモ）</title></head>"
         f"<body><h1>会社案内（デモ）</h1><h2>お知らせ</h2><ul>{items}</ul>"
@@ -33,22 +54,22 @@ def index():
 
 
 @app.put("/corp/admin/media")
-async def upload_media(name: str, request: Request):
-    # 脆弱性（入口）：
-    # - 管理者の確認をしていない（X-Admin-Token を見ていない）
-    # - name をそのまま連結しているため「../」で公開ディレクトリの外（EC サイトの静的ファイル）へ書き込める
-    # - 画像以外の拡張子（.js など）も受け付ける
+async def upload_media(name: str, request: Request, x_admin_token: Optional[str] = Header(default=None)):
+    require_admin(x_admin_token)
+    dest = safe_media_path(name)
     data = await request.body()
-    dest = os.path.join(str(MEDIA_DIR), name)
-    os.makedirs(os.path.dirname(dest), exist_ok=True)
-    with open(dest, "wb") as f:
-        f.write(data)
-    return JSONResponse({"stored": name, "bytes": len(data)}, status_code=201)
+    if len(data) > MAX_BYTES:
+        raise HTTPException(status_code=413, detail="too_large")
+    tmp = dest.with_name(f".{dest.name}.tmp")
+    tmp.write_bytes(data)
+    os.replace(tmp, dest)
+    return JSONResponse({"stored": dest.name, "bytes": len(data)}, status_code=201)
 
 
 @app.get("/corp/media/{name}")
 def get_media(name: str):
-    path = MEDIA_DIR / name
+    path = safe_media_path(name)
     if not path.is_file():
         raise HTTPException(status_code=404, detail="not_found")
-    return FileResponse(path)
+    ext = path.suffix.lstrip(".").lower()
+    return FileResponse(path, media_type=MEDIA_TYPES[ext], headers={"X-Content-Type-Options": "nosniff"})

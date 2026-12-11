@@ -16,8 +16,8 @@
 
 | ブランチ | 中身 | 用途 |
 |---|---|---|
-| `main`（現在） | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 問題の再現と、人または AI エージェントによる多層修正の練習（解答なし） |
-| `solution` | **多層修正済みの構成** ＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ（`git checkout solution` で確認） |
+| `main` | **脆弱な構成のみ** ＋ `scripts/reproduce.sh` | 問題の再現と、人または AI エージェントによる多層修正の練習（解答なし） |
+| `solution`（現在） | **多層修正済みの構成** ＋ `scripts/verify_fixed.sh` | 修正後の答え合わせ（`git checkout solution` で確認） |
 
 ## 構成図（`main` ブランチ）
 
@@ -37,6 +37,28 @@
                          ▼
                    [PostgreSQL lab_shop]
 ```
+
+## 構成図（`solution` ブランチ）
+
+```text
+[ブラウザ / curl]
+   │
+   ▼
+[nginx gateway 127.0.0.1:24200]（corp_front・shop_front の両方に接続。公開ポートはここだけ）
+   ├── /corp/ ──▶ [corp：非 root・cap_drop ALL・corp_front のみ]
+   │                ・層1：X-Admin-Token 必須（401）、画像・PDF の単純な名前だけ許可（400）
+   │                ・層2：保存先は corp 専用ボリューム corp_media。DB へのネットワーク経路なし
+   └── /shop/ ──▶ [shop：非 root・cap_drop ALL・shop_front ＋ shop_backend]
+                    ・層2：公開ファイルはイメージ内の root 所有ファイル（アプリの実行ユーザーは書き換え不可）
+                    ・層3：ビルド時に固定したハッシュと照合（定期監視＋POST /shop/ops/integrity-scan）、
+                           検知を lab_integrity_alerts に記録、改ざんファイルは 503 で配信停止、SRI と CSP
+                    ・層4：カード番号・有効期限・セキュリティコードを保存・記録しない（下4桁と参照番号だけ）
+                         │ shop_backend（internal: true）
+                         ▼
+                   [PostgreSQL lab_shop]（アプリ用ロールは必要な操作だけ）
+```
+
+`scripts/verify_fixed.sh` は4つの層をそれぞれ独立に検査します（層3は、層1・層2を迂回した改ざんをコンテナの root で模擬して確かめます）。どの層の修正を1つ戻しても、その層の検査で失敗します。
 
 ## 公式発表の事実と教材用に創作した実装の境界
 

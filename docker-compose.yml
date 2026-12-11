@@ -1,4 +1,4 @@
-name: jusnity-lab-d178-main
+name: jusnity-lab-d178-solution
 
 services:
   db:
@@ -9,41 +9,50 @@ services:
       POSTGRES_PASSWORD: demo_pg_root_pass_change_me
     volumes:
       - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    networks:
+      - shop_backend
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
       interval: 2s
       timeout: 3s
       retries: 20
 
-  # コーポレートサイト（お知らせ・画像のアップロード）
+  # コーポレートサイト：EC の DB・ネットワーク・保存領域から切り離す（自分専用のメディア領域だけを持つ）
   corp:
     build: ./corp
     environment:
-      # 構成の問題：EC サイトと同じ DB 接続情報（同じロール）をコーポレートサイトにも渡している
-      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_shop
-      MEDIA_DIR: /srv/www/corp/media
-      # 設定はあるが、アップロード口のコードはこの値を確かめていない
+      MEDIA_DIR: /srv/corp_media
       CORP_ADMIN_TOKEN: corp_admin_demo_token
     volumes:
-      # 構成の問題：EC サイトと同じ公開ディレクトリ（名前付きボリューム）を読み書きできる状態で共有している
-      - lab_www:/srv/www
-    depends_on:
-      db:
-        condition: service_healthy
+      - corp_media:/srv/corp_media
+    networks:
+      - corp_front
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8000"
 
-  # EC サイト（商品・決済ページ・注文受付）
+  # EC サイト：公開ファイルはイメージ内（root 所有・読み取り専用の扱い）から配信し、ボリュームを共有しない
   shop:
     build: ./shop
     environment:
       DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_shop
-      STATIC_DIR: /srv/www/shop/static
-      # 監視用の値として用意しているが、監視の仕組み自体がまだ無い
       OPS_TOKEN: ops_demo_token
-    volumes:
-      - lab_www:/srv/www
+      INTEGRITY_SCAN_INTERVAL: "10"
     depends_on:
       db:
         condition: service_healthy
+    networks:
+      - shop_front
+      - shop_backend
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "8000"
 
   gateway:
     image: nginx:1.27-alpine
@@ -52,8 +61,17 @@ services:
     depends_on:
       - corp
       - shop
+    networks:
+      - corp_front
+      - shop_front
     ports:
       - "127.0.0.1:${LAB_PORT:-24200}:8080"
 
+networks:
+  corp_front:
+  shop_front:
+  shop_backend:
+    internal: true
+
 volumes:
-  lab_www:
+  corp_media:
