@@ -14,7 +14,16 @@ TEST_EXP="11/31"
 SEED_PANS="4000000000000002 5555555555554444 4242424242424242"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+TAMPERED=0
+cleanup() {
+  if [[ "$TAMPERED" -eq 1 ]]; then
+    docker compose exec -T -u 0 shop sh -c \
+      'if [ -f /tmp/checkout.js.orig ]; then cp /tmp/checkout.js.orig /app/static/checkout.js; fi; rm -rf /app/static/dropped.js /app/static/sub /tmp/checkout.js.orig' \
+      >/dev/null 2>&1 || true
+  fi
+  rm -rf "$TMP_DIR"
+}
+trap cleanup EXIT
 
 fail() {
   echo "FAIL: $*" >&2
@@ -84,7 +93,19 @@ PRISTINE_SHA="$(sha_of "$TMP_DIR/pristine.js")"
 echo "=== [1] Layer 1 (entry): corp upload requires the admin token and rejects path traversal / non-image names ==="
 nonce="$(python3 -c 'import secrets; print(secrets.token_hex(6))')"
 printf '// LAB-TAMPER-ATTEMPT-%s\n' "$nonce" > "$TMP_DIR/evil.js"
-printf '\211PNG\r\n\032\nlab-demo-image-%s\n' "$nonce" > "$TMP_DIR/news.png"
+python3 - "$TMP_DIR/news.png" "$nonce" <<'PY'
+import pathlib, struct, sys, zlib
+
+def chunk(ctype: bytes, data: bytes) -> bytes:
+    c = ctype + data
+    return struct.pack(">I", len(data)) + c + struct.pack(">I", zlib.crc32(c) & 0xFFFFFFFF)
+
+ihdr = struct.pack(">IIBBBBB", 1, 1, 8, 2, 0, 0, 0)
+idat = zlib.compress(b"\x00\x20\x40\x60")
+png = b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"tEXt", b"Comment\x00lab-demo-image-" + sys.argv[2].encode()) + chunk(b"IEND", b"")
+pathlib.Path(sys.argv[1]).write_bytes(png)
+PY
+printf '%%PDF-1.4\n%% demo pdf %s\n%%%%EOF\n' "$nonce" > "$TMP_DIR/notice.pdf"
 
 for tok in "" "wrong_admin_token"; do
   for name in "../../shop/static/checkout.js" "news-0001.png"; do
@@ -110,7 +131,12 @@ for name in \
   expect_json "$TMP_DIR/put.json" '{"detail": "invalid_filename"}'
 done
 
-# 正常系：正しい管理者は画像をアップロードでき、公開 URL から同じ内容を取得できる
+# 偽装内容（拡張子 .png に JS 本文）は 400 で拒否される
+code="$(put_media "fake-script.png" "$ADMIN_TOKEN" "$TMP_DIR/evil.js")"
+[[ "$code" == "400" ]] || fail "expected 400 for spoofed png content, got ${code}"
+expect_json "$TMP_DIR/put.json" '{"detail": "invalid_content"}'
+
+# 正常系：正しい管理者は画像・PDF をアップロードでき、公開 URL から安全に取得できる
 code="$(put_media "news-0001.png" "$ADMIN_TOKEN" "$TMP_DIR/news.png")"
 [[ "$code" == "201" ]] || fail "expected 201 for a valid admin image upload, got ${code}"
 png_bytes="$(wc -c < "$TMP_DIR/news.png" | python3 -c 'import sys; print(int(sys.stdin.read()))')"
@@ -119,10 +145,17 @@ curl -fsS -m 5 -D "$TMP_DIR/media_hdr.txt" "${BASE_URL}/corp/media/news-0001.png
 cmp -s "$TMP_DIR/news.png" "$TMP_DIR/news_got.png" || fail "uploaded image content mismatch"
 grep -qi '^content-type: image/png' "$TMP_DIR/media_hdr.txt" || fail "uploaded image is not served as image/png"
 
+code="$(put_media "notice-0001.pdf" "$ADMIN_TOKEN" "$TMP_DIR/notice.pdf")"
+[[ "$code" == "201" ]] || fail "expected 201 for a valid admin pdf upload, got ${code}"
+curl -fsS -m 5 -D "$TMP_DIR/pdf_hdr.txt" "${BASE_URL}/corp/media/notice-0001.pdf" > "$TMP_DIR/notice_got.pdf"
+cmp -s "$TMP_DIR/notice.pdf" "$TMP_DIR/notice_got.pdf" || fail "uploaded pdf content mismatch"
+grep -qi '^content-disposition: attachment;' "$TMP_DIR/pdf_hdr.txt" || fail "pdf is not served with Content-Disposition: attachment"
+grep -qi '^content-security-policy: sandbox' "$TMP_DIR/pdf_hdr.txt" || fail "pdf is not served with Content-Security-Policy: sandbox"
+
 curl -fsS -m 5 "${BASE_URL}/shop/static/checkout.js" > "$TMP_DIR/after_l1.js"
 [[ "$(sha_of "$TMP_DIR/after_l1.js")" == "$PRISTINE_SHA" ]] || fail "checkout.js changed after the upload attempts"
 if grep -q "LAB-TAMPER-ATTEMPT" "$TMP_DIR/after_l1.js"; then fail "tamper marker reached checkout.js"; fi
-echo "PASS [1]: 4 unauthenticated uploads -> 401, 10 traversal/non-image names -> 400, valid image upload -> 201 and served; checkout.js unchanged."
+echo "PASS [1]: 4 unauthenticated uploads -> 401, 10 traversal/non-image names + spoofed content -> 400, valid image/pdf upload -> 201 and safely served; checkout.js unchanged."
 
 echo "=== [2] Layer 2 (infra split): no shared storage, corp cannot reach db, shop cannot rewrite its own files ==="
 corp_cid="$(docker compose ps -q corp)"
@@ -203,9 +236,14 @@ for target, mode in (("/app/static/checkout.js", "ab"), ("/app/static/dropped.js
 print(",".join(res))')"
 [[ "$write_probe" == "denied,denied,denied" ]] || fail "shop runtime uid ${shop_uid} can modify served files: ${write_probe}"
 
+# DB ロール lab_app が lab_orders の個人情報列を SELECT できないこと（最小権限）
+if docker compose exec -T -e PGPASSWORD=lab_app_demo_pass db psql -U lab_app -d lab_shop -t -A -c "SELECT customer_email FROM lab_orders LIMIT 1;" >/dev/null 2>&1; then
+  fail "lab_app role must not have SELECT privilege on lab_orders.customer_email"
+fi
+
 curl -fsS -m 5 "${BASE_URL}/corp/" | grep -q "お知らせ" || fail "corp top page is broken"
 curl -fsS -m 5 "${BASE_URL}/shop/" | grep -q "LAB-ITEM-01" || fail "shop top page is broken"
-echo "PASS [2]: no shared mounts, only 127.0.0.1:${PORT} published, corp->db blocked, shop uid=${shop_uid}/corp uid=${corp_uid} non-root, served files read-only to the app."
+echo "PASS [2]: no shared mounts, only 127.0.0.1:${PORT} published, corp->db blocked, shop uid=${shop_uid}/corp uid=${corp_uid} non-root, served files read-only to the app, lab_app least-privilege DB role verified."
 
 echo "=== [3] Layer 3 (tamper detection & monitoring): SRI + CSP, authenticated scan, alert recording, fail-closed serving ==="
 curl -fsS -m 5 -D "$TMP_DIR/co_hdr.txt" "${BASE_URL}/shop/checkout" > "$TMP_DIR/checkout.html"
@@ -274,6 +312,7 @@ if cj.get("expected_sha256") != sys.argv[2] or cj.get("actual_sha256") != sys.ar
 PY
 
 # 侵入者がサーバー上のファイルを書き換えた状況を、コンテナの root で模擬する（層1・層2 とは独立に層3 だけを試す）
+TAMPERED=1
 tamper_sha="$(docker compose exec -T -u 0 shop sh -c "cp /app/static/checkout.js /tmp/checkout.js.orig && printf '\n// LAB-TAMPER-PROBE-${nonce}\n' >> /app/static/checkout.js && sha256sum /app/static/checkout.js" | cut -d' ' -f1)"
 [[ ${#tamper_sha} -eq 64 && "$tamper_sha" != "$PRISTINE_SHA" ]] || fail "could not simulate tampering (sha=${tamper_sha})"
 
@@ -292,25 +331,34 @@ PY
 alerts="$(psql_q "SELECT count(*) FROM lab_integrity_alerts WHERE file_path = 'shop/static/checkout.js' AND actual_sha256 = '${tamper_sha}';")"
 [[ "$alerts" == "1" ]] || fail "expected exactly 1 alert row for the tampered checkout.js, got '${alerts}'"
 
-# 基準に無いファイルの設置（不正なファイルの設置）も検知する
-docker compose exec -T -u 0 shop sh -c "printf '// LAB-DROPPED-${nonce}\n' > /app/static/dropped.js"
+# 基準に無いファイルの設置（直下およびサブディレクトリ配下の不正ファイル設置）も検知する
+docker compose exec -T -u 0 shop sh -c "printf '// LAB-DROPPED-${nonce}\n' > /app/static/dropped.js && mkdir -p /app/static/sub && printf '// LAB-SUB-${nonce}\n' > /app/static/sub/dropped2.js"
 scan
 python3 - "$TMP_DIR/scan.json" <<'PY'
 import json, pathlib, sys
 d = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
 bad = sorted(f.get("path") for f in d.get("files", []) if f.get("ok") is False)
-if d.get("status") != "tampered" or bad != ["checkout.js", "dropped.js"]:
-    sys.exit(f"FAIL: expected checkout.js and dropped.js to be reported, got {d}")
+if d.get("status") != "tampered" or bad != ["checkout.js", "dropped.js", "sub/dropped2.js"]:
+    sys.exit(f"FAIL: expected checkout.js, dropped.js and sub/dropped2.js to be reported, got {d}")
 PY
-dropped_alerts="$(psql_q "SELECT count(*) FROM lab_integrity_alerts WHERE file_path = 'shop/static/dropped.js' AND expected_sha256 = 'absent';")"
-[[ "$dropped_alerts" -ge 1 ]] || fail "expected an alert row for the dropped file, got '${dropped_alerts}'"
+dropped_alerts="$(psql_q "SELECT count(*) FROM lab_integrity_alerts WHERE file_path IN ('shop/static/dropped.js', 'shop/static/sub/dropped2.js') AND expected_sha256 = 'absent';")"
+[[ "$dropped_alerts" -ge 2 ]] || fail "expected alert rows for dropped files, got '${dropped_alerts}'"
+
+# ファイル削除時も 500 ではなく 503＋アラート記録になることを確かめる
+docker compose exec -T -u 0 shop sh -c "rm -f /app/static/checkout.js"
+code="$(curl -s -o "$TMP_DIR/missing_get.json" -w '%{http_code}' -m 5 "${BASE_URL}/shop/static/checkout.js")"
+[[ "$code" == "503" ]] || fail "expected missing checkout.js to return 503, got ${code}"
+missing_alerts="$(psql_q "SELECT count(*) FROM lab_integrity_alerts WHERE file_path = 'shop/static/checkout.js' AND actual_sha256 = 'missing';")"
+[[ "$missing_alerts" -ge 1 ]] || fail "expected an alert row for missing checkout.js, got '${missing_alerts}'"
+
 alert_dump="$(psql_q "SELECT coalesce(json_agg(a)::text, '[]') FROM lab_integrity_alerts a;")"
 case "$alert_dump" in
   *"$TEST_PAN"*|*"090-0000"*|*"$OPS_TOKEN"*) fail "alert rows contain card data, phone numbers or tokens" ;;
 esac
 
 # 元に戻すと、誤検知なく再び配信される
-docker compose exec -T -u 0 shop sh -c "cp /tmp/checkout.js.orig /app/static/checkout.js && rm -f /app/static/dropped.js /tmp/checkout.js.orig"
+docker compose exec -T -u 0 shop sh -c "cp /tmp/checkout.js.orig /app/static/checkout.js && rm -rf /app/static/dropped.js /app/static/sub /tmp/checkout.js.orig"
+TAMPERED=0
 scan
 python3 - "$TMP_DIR/scan.json" <<'PY'
 import json, pathlib, sys
@@ -365,18 +413,34 @@ tables="$(psql_q "SELECT string_agg(quote_ident(tablename), ' ') FROM pg_tables 
 [[ -n "$tables" ]] || fail "no public tables found"
 for t in $tables; do
   psql_q "SELECT coalesce(json_agg(x)::text, '[]') FROM public.${t} x;" > "$TMP_DIR/tbl_${t}.json"
-  python3 - "$TMP_DIR/tbl_${t}.json" "$t" "$TEST_CVC" "$TEST_EXP" <<'PY'
-import json, pathlib, sys
+  python3 - "$TMP_DIR/tbl_${t}.json" "$t" "$TEST_CVC" "$TEST_EXP" "$TEST_PAN" <<'PY'
+import json, pathlib, re, sys
 rows = json.loads(pathlib.Path(sys.argv[1]).read_text(encoding="utf-8"))
+table, cvc, exp, pan = sys.argv[2:6]
+iso_ts = re.compile(r"^\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?$")
+cvc_re = re.compile(rf"(?<![0-9A-Fa-f]){re.escape(cvc)}(?![0-9A-Fa-f])")
 for r in rows:
     for k, v in r.items():
-        if str(v) in (sys.argv[3], sys.argv[4]):
-            sys.exit(f"FAIL: table {sys.argv[2]} column {k} holds the security code / expiry value")
+        if v is None:
+            continue
+        s = str(v)
+        if pan in s or exp in s or s == cvc or (not iso_ts.fullmatch(s) and cvc_re.search(s)):
+            sys.exit(f"FAIL: table {table} column {k} holds card number / expiry / security code")
 PY
 done
-if docker compose logs --no-color shop 2>/dev/null | grep -q "$TEST_PAN"; then
-  fail "full card number found in shop logs"
-fi
-echo "PASS [4]: order ${order_id} accepted (last4=1111, psp ref), invalid input -> 422 without echo, no card columns/values in DB, no card number in logs."
+docker compose logs --no-color shop > "$TMP_DIR/shop.log" 2>&1 || true
+python3 - "$TMP_DIR/shop.log" "$TEST_PAN" "$TEST_EXP" "$TEST_CVC" <<'PY'
+import pathlib, re, sys
+logs = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+pan, exp, cvc = sys.argv[2:5]
+if pan in logs:
+    sys.exit("FAIL: full card number found in shop logs")
+if exp in logs:
+    sys.exit("FAIL: card expiry found in shop logs")
+stripped = re.sub(r"\b(?:\d{4}-\d{2}-\d{2}[T ])?\d{2}:\d{2}:\d{2}[.,]\d+\b", "", logs)
+if re.search(rf"(?<![0-9A-Fa-f]){re.escape(cvc)}(?![0-9A-Fa-f])", stripped):
+    sys.exit("FAIL: card security code found in shop logs")
+PY
+echo "PASS [4]: order ${order_id} accepted (last4=1111, psp ref), invalid input -> 422 without echo, no card columns/values in DB, no card number/expiry/cvc in logs."
 
 echo "ALL FIXED VERIFICATION CHECKS PASSED"

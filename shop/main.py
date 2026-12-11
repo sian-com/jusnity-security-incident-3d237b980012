@@ -63,10 +63,12 @@ def integrity_scan() -> dict:
             "expected_sha256": meta["sha256"],
             "actual_sha256": actual,
         })
-    # 基準に無いファイルが置かれた場合（不正なファイルの設置）も検知する
-    for path in sorted(STATIC_DIR.iterdir()):
-        if path.is_file() and path.name not in MANIFEST:
-            files.append({"path": path.name, "ok": False, "expected_sha256": "absent", "actual_sha256": sha256_of(path)})
+    # 基準に無いファイルが置かれた場合（サブディレクトリ配下を含む不正なファイルの設置）も検知する
+    for path in sorted(STATIC_DIR.rglob("*")):
+        if path.is_file():
+            rel = path.relative_to(STATIC_DIR).as_posix()
+            if rel not in MANIFEST:
+                files.append({"path": rel, "ok": False, "expected_sha256": "absent", "actual_sha256": sha256_of(path)})
     bad = [f for f in files if not f["ok"]]
     record_alerts(bad)
     return {"status": "tampered" if bad else "ok", "files": files}
@@ -96,7 +98,11 @@ def static_file(name: str):
     meta = MANIFEST.get(name)
     if meta is None:
         raise HTTPException(status_code=404, detail="not_found")
-    data = (STATIC_DIR / name).read_bytes()
+    try:
+        data = (STATIC_DIR / name).read_bytes()
+    except FileNotFoundError:
+        record_alerts([{"path": name, "expected_sha256": meta["sha256"], "actual_sha256": "missing"}])
+        raise HTTPException(status_code=503, detail="integrity_check_failed")
     actual = hashlib.sha256(data).hexdigest()
     if not hmac.compare_digest(actual, meta["sha256"]):
         # 改ざんされたファイルは配信せず、記録を残す

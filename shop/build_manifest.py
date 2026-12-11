@@ -12,11 +12,12 @@ STATIC_DIR = Path("/app/static")
 OUT = Path("/app/integrity_manifest.json")
 
 files = {}
-for path in sorted(STATIC_DIR.iterdir()):
+for path in sorted(STATIC_DIR.rglob("*")):
     if not path.is_file():
         continue
+    rel = path.relative_to(STATIC_DIR).as_posix()
     data = path.read_bytes()
-    files[path.name] = {
+    files[rel] = {
         "sha256": hashlib.sha256(data).hexdigest(),
         "sri": "sha384-" + base64.b64encode(hashlib.sha384(data).digest()).decode("ascii"),
     }

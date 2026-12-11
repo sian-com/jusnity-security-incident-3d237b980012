@@ -50,8 +50,8 @@ INSERT INTO lab_orders (item_code, quantity, customer_name, customer_email, cust
     ('LAB-ITEM-01', 3, '鈴木 一郎', 'ichiro.suzuki@example.invalid', '090-0000-0033', '東京都サンプル区3-3-3',
      '4242', 'psp_ref_demo_0003');
 
--- 修正：アプリ用ロールは必要な操作だけ（注文は追加のみ、警告は追加と参照のみ）
+-- 修正：アプリ用ロールは必要な操作だけ（注文は追加と RETURNING order_id のみ、警告は追加と参照のみ）
 GRANT SELECT ON lab_products TO lab_app;
-GRANT SELECT, INSERT ON lab_orders TO lab_app;
+GRANT INSERT, SELECT (order_id) ON lab_orders TO lab_app;
 GRANT SELECT, INSERT ON lab_integrity_alerts TO lab_app;
 GRANT USAGE ON SEQUENCE lab_orders_order_id_seq, lab_integrity_alerts_alert_id_seq TO lab_app;
