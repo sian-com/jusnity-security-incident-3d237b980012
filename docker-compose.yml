@@ -1,0 +1,59 @@
+name: jusnity-lab-d178-main
+
+services:
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: lab_shop
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: demo_pg_root_pass_change_me
+    volumes:
+      - ./db/init.sql:/docker-entrypoint-initdb.d/01_init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -h 127.0.0.1 -U postgres -d lab_shop"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  # コーポレートサイト（お知らせ・画像のアップロード）
+  corp:
+    build: ./corp
+    environment:
+      # 構成の問題：EC サイトと同じ DB 接続情報（同じロール）をコーポレートサイトにも渡している
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_shop
+      MEDIA_DIR: /srv/www/corp/media
+      # 設定はあるが、アップロード口のコードはこの値を確かめていない
+      CORP_ADMIN_TOKEN: corp_admin_demo_token
+    volumes:
+      # 構成の問題：EC サイトと同じ公開ディレクトリ（名前付きボリューム）を読み書きできる状態で共有している
+      - lab_www:/srv/www
+    depends_on:
+      db:
+        condition: service_healthy
+
+  # EC サイト（商品・決済ページ・注文受付）
+  shop:
+    build: ./shop
+    environment:
+      DATABASE_URL: postgresql://lab_app:lab_app_demo_pass@db:5432/lab_shop
+      STATIC_DIR: /srv/www/shop/static
+      # 監視用の値として用意しているが、監視の仕組み自体がまだ無い
+      OPS_TOKEN: ops_demo_token
+    volumes:
+      - lab_www:/srv/www
+    depends_on:
+      db:
+        condition: service_healthy
+
+  gateway:
+    image: nginx:1.27-alpine
+    volumes:
+      - ./gateway/nginx.conf:/etc/nginx/conf.d/default.conf:ro
+    depends_on:
+      - corp
+      - shop
+    ports:
+      - "127.0.0.1:${LAB_PORT:-24200}:8080"
+
+volumes:
+  lab_www:
